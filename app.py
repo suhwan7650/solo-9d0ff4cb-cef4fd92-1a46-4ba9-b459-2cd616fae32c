@@ -8,6 +8,16 @@
 - 刷盘发起后受理的写入不拖住本轮刷盘;
 - 迟到的旧写放行时,若同块已有更新的数据落盘,则丢弃,不得回盖;
 - 网页可读取真实盘面(直接从盘文件读出),并显示刷盘结果与仍在等待的写入。
+
+接管演练(两台主机接管共享盘):
+- 在网页选相邻两块:前块是"占用标记",后块是"交接检查点";
+- 先对两块读盘领取凭据(内容 + 每块单调版本号);任一目标块发生新写落盘,
+  哪怕内容完全相同,版本号也会前进,旧凭据即作废,必须重新读盘;
+- 再选链路提交两块的新内容:两块版本都与凭据一致才允许进入临界区写盘,
+  两条链路凭同一版凭据并发争抢,全局锁 + 乐观版本保证最多一方成功;
+- 两块都同步成功才算接管成功;可注入"第二块写盘失败",此时两块整体回滚,
+  盘面两块都恢复原内容;
+- 接管成功后,队列里针对这两块的旧写一律作废,放行时不得回盖接管结果。
 """
 import os
 import threading
@@ -27,10 +37,17 @@ STATE = {
     "next_seq": 1,                        # 下一个受理序号(全局递增)
     "writes": [],                         # 全部写入记录(HELD/SYNCED/COVERED)
     "block_seq": [0] * NUM_BLOCKS,        # 每块已落盘的最高受理序号
+    "block_ver": [0] * NUM_BLOCKS,        # 每块单调版本:任何落盘(含同内容)都 +1
     "gate": {name: False for name in LINKS},  # True = 链路闸门暂扣中
     "flush": None,                        # 进行中的刷盘
     "flush_history": [],                  # 已完成的刷盘(新的在前)
     "next_flush_id": 1,
+    # 接管演练
+    "credentials": [],                    # 已领取的凭据(新的在前)
+    "next_cred_id": 1,
+    "takeover_history": [],               # 已完成的接管尝试(新的在前)
+    "next_takeover_id": 1,
+    "inject_second_fail": False,          # 故障注入:接管第二块写盘失败
     "log": [],
 }
 
@@ -58,6 +75,30 @@ def ensure_disk():
     elif os.path.getsize(DISK_FILE) < size:
         with open(DISK_FILE, "ab") as f:
             f.truncate(size)
+
+
+def read_block_raw(b):
+    """从盘文件读出一个块的原始字节。"""
+    with open(DISK_FILE, "rb") as f:
+        f.seek(b * BLOCK_SIZE)
+        return f.read(BLOCK_SIZE)
+
+
+def raw_to_text(raw):
+    return raw.split(b"\x00")[0].decode("utf-8", "replace")
+
+
+def write_block_raw(b, payload):
+    """把一个块的原始字节原样写回(接管回滚用)。"""
+    with open(DISK_FILE, "r+b") as f:
+        f.seek(b * BLOCK_SIZE)
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def encode_block(text):
+    return text.encode("utf-8", "replace")[:BLOCK_SIZE].ljust(BLOCK_SIZE, b"\x00")
 
 
 def preview(text, n=24):
@@ -130,10 +171,14 @@ def apply_write(w):
         f.flush()
         os.fsync(f.fileno())
     STATE["block_seq"][b] = w["seq"]
+    STATE["block_ver"][b] += 1  # 任何新写落盘都推进版本,即使内容与旧内容相同
     w["state"] = "SYNCED"
     w["resolved_at"] = now()
-    w["note"] = (w["note"] + ";" if w["note"] else "") + "已同步到盘文件"
-    log_event(f"写入 #{w['seq']}({w['link']} 块{b})已同步到盘文件")
+    w["ver_after"] = STATE["block_ver"][b]
+    w["note"] = (w["note"] + ";" if w["note"] else "") + \
+        f"已同步到盘文件(块{b}版本 v{STATE['block_ver'][b]})"
+    log_event(f"写入 #{w['seq']}({w['link']} 块{b})已同步到盘文件,"
+              f"块{b}版本推进到 v{STATE['block_ver'][b]}")
     # 同块更旧的暂扣写被本笔覆盖,无需再落盘
     for o in STATE["writes"]:
         if o["state"] == "HELD" and o["block"] == b and o["seq"] < w["seq"]:
@@ -277,6 +322,12 @@ def api_status():
             "last_flush": (flush_public(STATE["flush_history"][0])
                            if STATE["flush_history"] else None),
             "recent": [write_public(w) for w in recent],
+            "takeover": {
+                "inject_second_fail": STATE["inject_second_fail"],
+                "credentials": [cred_public(c) for c in STATE["credentials"][:8]],
+                "attempts": [takeover_public(t)
+                             for t in STATE["takeover_history"][:8]],
+            },
             "log": STATE["log"][-30:][::-1],
         })
 
@@ -290,15 +341,198 @@ def api_disk():
             for b in range(NUM_BLOCKS):
                 f.seek(b * BLOCK_SIZE)
                 raw = f.read(BLOCK_SIZE)
-                if any(raw):
-                    text = raw.split(b"\x00")[0].decode("utf-8", "replace")
-                    blocks.append({
-                        "block": b,
-                        "seq": STATE["block_seq"][b],
-                        "used": len(raw.rstrip(b"\x00")),
-                        "text": text[:64],
-                    })
-        return jsonify({"ok": True, "read_at": ts(now()), "blocks": blocks})
+                text = raw.split(b"\x00")[0].decode("utf-8", "replace")
+                blocks.append({
+                    "block": b,
+                    "seq": STATE["block_seq"][b],
+                    "ver": STATE["block_ver"][b],
+                    "used": len(raw.rstrip(b"\x00")),
+                    "text": text[:64],
+                    "empty": not any(raw),
+                })
+        return jsonify({"ok": True, "read_at": ts(now()), "blocks": blocks,
+                        "all_versions": STATE["block_ver"][:]})
+
+
+def cred_public(c):
+    return {
+        "id": c["id"],
+        "marker_block": c["marker_block"],
+        "checkpoint_block": c["checkpoint_block"],
+        "issued_at": ts(c["issued_at"]),
+        "blocks": [
+            {"block": x["block"], "role": x["role"], "ver": x["ver"],
+             "text": x["text"]}
+            for x in c["blocks"]
+        ],
+        "stale": (c["blocks"][0]["ver"] != STATE["block_ver"][c["marker_block"]]
+                  or c["blocks"][1]["ver"] != STATE["block_ver"][c["checkpoint_block"]]),
+    }
+
+
+def takeover_public(t):
+    d = {
+        "id": t["id"], "link": t["link"],
+        "marker_block": t["marker_block"], "checkpoint_block": t["checkpoint_block"],
+        "cred_id": t["cred_id"], "result": t["result"],
+        "attempted_at": ts(t["attempted_at"]),
+        "new_marker": preview(t["new_marker"]),
+        "new_checkpoint": preview(t["new_checkpoint"]),
+        "detail": t["detail"],
+        "vers_after": t.get("vers_after"),
+    }
+    if t.get("finished_at"):
+        d["duration_s"] = round(t["finished_at"] - t["attempted_at"], 2)
+    return d
+
+
+@app.post("/api/takeover/credential")
+def api_takeover_credential():
+    """读盘领取凭据:对相邻两块真实读盘,记录内容与当前版本。
+
+    任一目标块之后发生新写落盘(哪怕内容相同),其版本号前进,凭据即失效。
+    写到别的块不动这两块的版本,不影响凭据。
+    """
+    body = request.get_json(force=True, silent=True) or {}
+    try:
+        b1 = int(body.get("marker_block"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "占用标记块号须为整数"}), 400
+    if not 0 <= b1 < NUM_BLOCKS - 1:
+        return jsonify({"ok": False,
+                        "msg": f"占用标记块号须在 0~{NUM_BLOCKS - 2} 之间,需与后一块相邻"}), 400
+    b2 = b1 + 1  # 交接检查点必须是相邻的后一块
+    with lock:
+        blocks = []
+        for b, role in ((b1, "占用标记"), (b2, "交接检查点")):
+            raw = read_block_raw(b)
+            blocks.append({"block": b, "role": role,
+                           "ver": STATE["block_ver"][b],
+                           "text": raw_to_text(raw),
+                           "_raw": raw})
+        cred = {"id": STATE["next_cred_id"], "marker_block": b1,
+                "checkpoint_block": b2, "issued_at": now(), "blocks": blocks}
+        STATE["next_cred_id"] += 1
+        STATE["credentials"].insert(0, cred)
+        del STATE["credentials"][20:]
+        log_event(f"领取接管凭据 #{cred['id']}:块{b1}(占用标记)v{blocks[0]['ver']}、"
+                  f"块{b2}(交接检查点)v{blocks[1]['ver']}")
+        return jsonify({"ok": True, "credential": cred_public(cred)})
+
+
+@app.post("/api/takeover/commit")
+def api_takeover_commit():
+    """凭凭据提交两块新内容,模拟一台主机接管共享盘。
+
+    - 两块版本都与凭据一致才允许写盘;任一目标块被写过(含同内容写)都须重新读盘;
+    - 全局锁 + 乐观版本:两条链路持同一版凭据并发,最多一方成功;
+    - 两块都同步成功才算接管成功;第二块故障时两块整体回滚为原内容。
+    """
+    body = request.get_json(force=True, silent=True) or {}
+    link = body.get("link")
+    if link not in LINKS:
+        return jsonify({"ok": False, "msg": "未知链路"}), 400
+    try:
+        cred_id = int(body.get("cred_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "凭据号须为整数"}), 400
+    new_marker = body.get("marker_data", "")
+    new_checkpoint = body.get("checkpoint_data", "")
+    if not isinstance(new_marker, str) or not new_marker:
+        return jsonify({"ok": False, "msg": "占用标记新内容不能为空"}), 400
+    if not isinstance(new_checkpoint, str) or not new_checkpoint:
+        return jsonify({"ok": False, "msg": "交接检查点新内容不能为空"}), 400
+
+    attempt = {"id": STATE["next_takeover_id"], "link": link,
+               "cred_id": cred_id, "marker_block": None, "checkpoint_block": None,
+               "new_marker": new_marker, "new_checkpoint": new_checkpoint,
+               "attempted_at": now(), "finished_at": None,
+               "result": None, "detail": "", "vers_after": None}
+    with lock:
+        STATE["next_takeover_id"] += 1
+        cred = next((c for c in STATE["credentials"] if c["id"] == cred_id), None)
+        if cred is None:
+            attempt.update(result="REJECTED", marker_block=-1, checkpoint_block=-1,
+                           detail="凭据不存在,请先读盘领取凭据", finished_at=now())
+            STATE["takeover_history"].insert(0, attempt)
+            del STATE["takeover_history"][20:]
+            log_event(f"接管尝试 #{attempt['id']}({link})拒绝:凭据 #{cred_id} 不存在")
+            return jsonify({"ok": False, "msg": attempt["detail"],
+                            "attempt": takeover_public(attempt)}), 409
+        b1, b2 = cred["marker_block"], cred["checkpoint_block"]
+        attempt["marker_block"], attempt["checkpoint_block"] = b1, b2
+        v1_old, v2_old = cred["blocks"][0]["ver"], cred["blocks"][1]["ver"]
+        cur1, cur2 = STATE["block_ver"][b1], STATE["block_ver"][b2]
+        if (v1_old, v2_old) != (cur1, cur2):
+            changed = [f"块{b1} v{v1_old}→v{cur1}" if cur1 != v1_old else None,
+                       f"块{b2} v{v2_old}→v{cur2}" if cur2 != v2_old else None]
+            detail = ("凭据已过期:目标块有新写落盘(" +
+                      "、".join(x for x in changed if x) + "),请重新读盘领取凭据")
+            attempt.update(result="STALE", detail=detail, finished_at=now())
+            STATE["takeover_history"].insert(0, attempt)
+            del STATE["takeover_history"][20:]
+            log_event(f"接管尝试 #{attempt['id']}({link})失败:{detail}")
+            return jsonify({"ok": False, "msg": detail,
+                            "attempt": takeover_public(attempt)}), 409
+
+        # 版本一致:备份两块原始字节,逐块落盘;任一失败整体回滚
+        snap1, snap2 = read_block_raw(b1), read_block_raw(b2)
+        fail_injected = STATE["inject_second_fail"]
+        try:
+            write_block_raw(b1, encode_block(new_marker))
+            STATE["block_ver"][b1] += 1
+            if fail_injected:
+                STATE["inject_second_fail"] = False  # 一次性故障,避免后续演练被卡住
+                raise IOError("注入故障:第二块(交接检查点)写盘失败")
+            write_block_raw(b2, encode_block(new_checkpoint))
+            STATE["block_ver"][b2] += 1
+        except OSError as exc:
+            # 两块都恢复为接管前的真实内容,版本号也回退
+            write_block_raw(b1, snap1)
+            write_block_raw(b2, snap2)
+            STATE["block_ver"][b1], STATE["block_ver"][b2] = v1_old, v2_old
+            detail = (f"第二块写盘失败({exc});两块已整体回滚,盘面恢复原内容,"
+                      f"版本保持 v{v1_old}/v{v2_old},凭据仍可复用")
+            attempt.update(result="FAILED", detail=detail, finished_at=now(),
+                           vers_after=[v1_old, v2_old])
+            STATE["takeover_history"].insert(0, attempt)
+            del STATE["takeover_history"][20:]
+            log_event(f"接管尝试 #{attempt['id']}({link}){detail}")
+            return jsonify({"ok": False, "msg": detail,
+                            "attempt": takeover_public(attempt)}), 500
+
+        # 两块都同步成功:确认接管。抬高水位并作废针对这两块的暂扣旧写
+        watermark = STATE["next_seq"]
+        STATE["block_seq"][b1] = max(STATE["block_seq"][b1], watermark)
+        STATE["block_seq"][b2] = max(STATE["block_seq"][b2], watermark)
+        dropped = 0
+        for w in STATE["writes"]:
+            if w["state"] == "HELD" and w["block"] in (b1, b2):
+                w["state"] = "COVERED"
+                w["resolved_at"] = now()
+                w["note"] = f"接管 #{attempt['id']} 已成功:块{w['block']} 旧写作废,不得回盖"
+                dropped += 1
+        detail = (f"两块均同步成功,接管确认;块{b1} v{v1_old}→v{cur1 + 1}、"
+                  f"块{b2} v{v2_old}→v{cur2 + 1};队列中 {dropped} 笔针对这两块的旧写已作废")
+        attempt.update(result="SUCCESS", detail=detail, finished_at=now(),
+                       vers_after=[STATE["block_ver"][b1], STATE["block_ver"][b2]])
+        STATE["takeover_history"].insert(0, attempt)
+        del STATE["takeover_history"][20:]
+        log_event(f"接管 #{attempt['id']}({link})成功:{detail}")
+        update_flush()
+        return jsonify({"ok": True, "attempt": takeover_public(attempt),
+                        "dropped_held": dropped})
+
+
+@app.post("/api/takeover/fault")
+def api_takeover_fault():
+    """故障注入开关:开启后,下一次接管提交在写第二块时失败(一次性)。"""
+    body = request.get_json(force=True, silent=True) or {}
+    enabled = bool(body.get("enabled"))
+    with lock:
+        STATE["inject_second_fail"] = enabled
+        log_event(f"故障注入:第二块写盘失败 {'已开启(下一次接管生效,一次性)' if enabled else '已关闭'}")
+        return jsonify({"ok": True, "inject_second_fail": enabled})
 
 
 @app.post("/api/reset")
@@ -307,17 +541,23 @@ def api_reset():
     with lock:
         STATE["writes"] = []
         STATE["block_seq"] = [0] * NUM_BLOCKS
+        STATE["block_ver"] = [0] * NUM_BLOCKS
         STATE["next_seq"] = 1
         STATE["flush"] = None
         STATE["flush_history"] = []
         STATE["next_flush_id"] = 1
         STATE["gate"] = {n: False for n in LINKS}
+        STATE["credentials"] = []
+        STATE["next_cred_id"] = 1
+        STATE["takeover_history"] = []
+        STATE["next_takeover_id"] = 1
+        STATE["inject_second_fail"] = False
         with open(DISK_FILE, "r+b") as f:
             f.truncate(0)
             f.truncate(BLOCK_SIZE * NUM_BLOCKS)
             f.flush()
             os.fsync(f.fileno())
-        log_event("演练重置:盘面清零,序号归一")
+        log_event("演练重置:盘面清零,序号与块版本归一,接管凭据清空")
         return jsonify({"ok": True})
 
 

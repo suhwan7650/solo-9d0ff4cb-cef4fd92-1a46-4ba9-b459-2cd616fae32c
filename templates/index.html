@@ -35,6 +35,12 @@
   .b-covered { background: #e9ecef; color: var(--mut); }
   .b-open { background: #ffe8d9; color: #bc4c00; }
   .b-done { background: #d3f9d8; color: var(--ok); }
+  .b-success { background: #d3f9d8; color: var(--ok); }
+  .b-stale { background: #fff3cd; color: var(--warn); }
+  .b-failed { background: #ffebe9; color: var(--bad); }
+  .b-rejected { background: #e9ecef; color: var(--mut); }
+  .cred-stale { color: var(--bad); font-weight: 700; }
+  .cred-fresh { color: var(--ok); font-weight: 700; }
   .gate { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid var(--bd);
           border-radius: 6px; margin-bottom: 8px; }
   .gate .name { font-weight: 700; font-family: monospace; }
@@ -101,13 +107,43 @@
     <div id="diskbox" class="muted">尚未读取。</div>
   </div>
 
+  <div class="card wide">
+    <h2>⑥ 两台主机接管共享盘(相邻两块:占用标记 + 交接检查点)</h2>
+    <div class="row">
+      <div><label>占用标记块号 b(检查点自动取 b+1)</label>
+        <input id="tk-block" type="number" min="0" max="{{ num_blocks - 2 }}" value="10" style="width:90px"></div>
+      <div><label>接管链路</label>
+        <select id="tk-link">{% for l in links %}<option value="{{ l }}">{{ l }}</option>{% endfor %}</select></div>
+      <div style="min-width:220px"><label>故障注入:第二块写盘失败(一次性)</label>
+        <label style="display:inline;margin:0"><input type="checkbox" id="tk-fault"> 开启(下一次接管提交生效)</label></div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <div style="min-width:260px"><label>占用标记新内容(块 b)</label>
+        <input id="tk-marker" style="width:240px" placeholder="例如 OWNER=host-A"></div>
+      <div style="min-width:260px"><label>交接检查点新内容(块 b+1)</label>
+        <input id="tk-ckpt" style="width:240px" placeholder="例如 EPOCH=2;CKPT=ok"></div>
+    </div>
+    <div style="margin-top:8px">
+      <button class="primary" onclick="takeoverRead()">1. 读盘领取凭据</button>
+      <button class="primary" onclick="takeoverCommit()">2. 提交接管(两块新内容)</button>
+      <span class="badge" id="tk-fault-badge"></span>
+    </div>
+    <div id="tk-msg" style="margin-top:6px;min-height:18px;font-size:13px"></div>
+    <div style="margin-top:8px">
+      <h3 style="margin:6px 0;font-size:13px;color:var(--mut)">已领取凭据(版本变化即失效)</h3>
+      <div id="credbox" class="muted">尚未领取。</div>
+      <h3 style="margin:8px 0 4px;font-size:13px;color:var(--mut)">接管尝试记录</h3>
+      <div id="tkbox" class="muted">暂无尝试。</div>
+    </div>
+  </div>
+
   <div class="card">
-    <h2>⑥ 最近写入记录</h2>
+    <h2>⑦ 最近写入记录</h2>
     <div id="recentbox"></div>
   </div>
 
   <div class="card">
-    <h2>⑦ 事件日志 <button class="sm warn" style="float:right" onclick="doReset()">重置演练</button></h2>
+    <h2>⑧ 事件日志 <button class="sm warn" style="float:right" onclick="doReset()">重置演练</button></h2>
     <div class="logbox" id="logbox"></div>
   </div>
 
@@ -148,17 +184,68 @@ async function readDisk() {
   const r = await api('/api/disk');
   document.getElementById('diskread').textContent = '读取于 '+r.read_at;
   const box = document.getElementById('diskbox');
-  if (!r.blocks.length) { box.innerHTML='<span class="muted">盘面全零,无任何数据块。</span>'; return; }
-  let h = '<table><tr><th>块号</th><th>已用字节</th><th>内容预览(文本)</th><th>最近落盘序号</th></tr>';
-  for (const b of r.blocks)
+  const used = r.blocks.filter(b=>!b.empty);
+  if (!used.length) {
+    box.innerHTML='<span class="muted">盘面全零,无任何数据块。各块当前版本:'+
+      r.blocks.map(b=>`${b.block}=v${b.ver}`).join(' ')+'</span>';
+    return;
+  }
+  let h = '<table><tr><th>块号</th><th>已用字节</th><th>内容预览(文本)</th><th>最近落盘序号</th><th>块版本</th></tr>';
+  for (const b of used)
     h += `<tr><td class="mono">${b.block}</td><td>${b.used}</td>`+
-         `<td class="mono">${esc(b.text)}</td><td>${b.seq?('#'+b.seq):'—'}</td></tr>`;
+         `<td class="mono">${esc(b.text)}</td><td>${b.seq?('#'+b.seq):'—'}</td>`+
+         `<td class="mono">v${b.ver}</td></tr>`;
   box.innerHTML = h+'</table>';
+}
+
+// ---------------- 接管演练 ----------------
+const TK_LABEL = {SUCCESS:'接管成功', STALE:'凭据过期', FAILED:'写盘失败回滚', REJECTED:'拒绝'};
+const TK_CLS = {SUCCESS:'b-success', STALE:'b-stale', FAILED:'b-failed', REJECTED:'b-rejected'};
+let lastCredId = null;
+
+function tkSay(m, ok=true){const e=document.getElementById('tk-msg');
+  e.textContent=m; e.style.color=ok?'#1a7f37':'#cf222e';}
+
+async function syncFault(){
+  const enabled = document.getElementById('tk-fault').checked;
+  await api('/api/takeover/fault','POST',{enabled});
+  refresh();
+}
+
+async function takeoverRead(){
+  const marker_block = parseInt(document.getElementById('tk-block').value, 10);
+  const r = await api('/api/takeover/credential','POST',{marker_block});
+  if (!r.ok){ tkSay(r.msg||'领取失败', false); return; }
+  lastCredId = r.credential.id;
+  tkSay(`已领取凭据 #${lastCredId}:块${r.credential.marker_block}/`+
+        `${r.credential.checkpoint_block},请提交两块新内容`);
+  refresh();
+}
+
+async function takeoverCommit(){
+  if (lastCredId === null){ tkSay('请先读盘领取凭据', false); return; }
+  await syncFault();
+  const body = {
+    link: document.getElementById('tk-link').value,
+    cred_id: lastCredId,
+    marker_data: document.getElementById('tk-marker').value,
+    checkpoint_data: document.getElementById('tk-ckpt').value,
+  };
+  const r = await api('/api/takeover/commit','POST',body);
+  if (r.ok){ tkSay(`接管 #${r.attempt.id} 成功:两块均已同步,旧写作废 ${r.dropped_held} 笔`); }
+  else { tkSay((r.attempt?('接管#'+r.attempt.id+' '):'')+(r.msg||'失败'), false); }
+  readDisk();
+  refresh();
 }
 
 async function refresh() {
   const s = await api('/api/status');
   document.getElementById('diskfile').textContent = s.meta.disk_file;
+  document.getElementById('tk-fault').checked = !!s.takeover.inject_second_fail;
+  document.getElementById('tk-fault-badge').textContent =
+    s.takeover.inject_second_fail ? '故障注入已开启:下一次接管第二块失败' : '故障注入:关闭';
+  document.getElementById('tk-fault-badge').className =
+    'badge ' + (s.takeover.inject_second_fail ? 'b-failed' : 'b-covered');
 
   // 链路闸门
   let g = '';
@@ -209,6 +296,36 @@ async function refresh() {
           `<td><span class="badge ${STATE_CLS[w.state]}">${STATE_LABEL[w.state]}</span></td>`+
           `<td class="muted">${esc(w.note)}</td></tr>`;
   document.getElementById('recentbox').innerHTML = rc+'</table>';
+
+  // 接管凭据
+  const cb = document.getElementById('credbox');
+  if (!s.takeover.credentials.length) cb.innerHTML = '<span class="muted">尚未领取。</span>';
+  else {
+    let h = '<table><tr><th>凭据</th><th>块(角色)</th><th>领取时版本/内容</th><th>当前状态</th><th>时间</th></tr>';
+    for (const c of s.takeover.credentials) {
+      const rows = c.blocks.map(x =>
+        `<td class="mono">块${x.block}(${esc(x.role)})</td>`+
+        `<td class="mono">v${x.ver} · ${esc(x.text)||'<i>空</i>'}</td>`).join('</tr><tr><td></td>');
+      h += `<tr><td class="mono">#${c.id}</td>${rows}`+
+           `<td><span class="${c.stale?'cred-stale':'cred-fresh'}">${c.stale?'已失效,须重读盘':'有效'}</span></td>`+
+           `<td>${c.issued_at}</td></tr>`;
+    }
+    cb.innerHTML = h + '</table>';
+  }
+
+  // 接管尝试
+  const tb = document.getElementById('tkbox');
+  if (!s.takeover.attempts.length) tb.innerHTML = '<span class="muted">暂无尝试。</span>';
+  else {
+    let h = '<table><tr><th>#</th><th>链路</th><th>块对/凭据</th><th>新内容(标记/检查点)</th><th>结果</th><th>说明</th></tr>';
+    for (const t of s.takeover.attempts)
+      h += `<tr><td class="mono">${t.id}</td><td>${esc(t.link)}</td>`+
+           `<td class="mono">${t.marker_block}/${t.checkpoint_block}<br>凭据 #${t.cred_id}</td>`+
+           `<td class="mono">${esc(t.new_marker)}<br>${esc(t.new_checkpoint)}</td>`+
+           `<td><span class="badge ${TK_CLS[t.result]}">${TK_LABEL[t.result]}</span></td>`+
+           `<td class="muted">${esc(t.detail)}</td></tr>`;
+    tb.innerHTML = h + '</table>';
+  }
 
   // 日志
   document.getElementById('logbox').innerHTML =
